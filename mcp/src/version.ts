@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 const CACHE = join(homedir(), ".cache", "axbridge", "update.json");
 const DAY = 24 * 60 * 60 * 1000;
 

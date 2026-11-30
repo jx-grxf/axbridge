@@ -13,6 +13,7 @@ import {
   summarizeAnalytics,
 } from "./analytics.js";
 import { call, listSessions, sessionFor } from "./bridge.js";
+import { describeLease, forceRelease, readLeases } from "./leases.js";
 import { ensureBooted, listDevices, openDeviceViewer, readSimulatorLogs, resolveDevice } from "./devices.js";
 import { collectDoctorReport, formatDoctorLines } from "./doctor.js";
 import { run, CommandError } from "./exec.js";
@@ -39,7 +40,9 @@ Usage
   npx axbridge-mcp tui [device]                     launch the interactive terminal UI
   npx axbridge-mcp doctor                           check macOS, Xcode, Device Hub/Simulator, sessions & analytics
   npx axbridge-mcp setup <claude|codex|cursor|all>  register the MCP server (--project for Cursor project config)
-  npx axbridge-mcp devices [--all] [--json]         list simulators and active axbridge sessions
+  npx axbridge-mcp devices [--all] [--json]         list simulators, bridge sessions and who holds them
+  npx axbridge-mcp sessions                         which agent session holds which simulator
+  npx axbridge-mcp release <device>                 free a simulator an agent session still holds
   npx axbridge-mcp boot <device> [--show]           boot simulator and optionally open Device Hub / Simulator
   npx axbridge-mcp screen [device] [--raw] [--json] print the current screen
   npx axbridge-mcp tap <target> [device]            tap an element by text, "#n", or "id:identifier"
@@ -183,12 +186,13 @@ async function devicesCmd(flags: Record<string, string | boolean>): Promise<numb
   const allDevices = await listDevices();
   const sessions = await listSessions();
   const sessMap = new Map(sessions.map((s) => [s.udid, s]));
+  const leaseMap = new Map((await readLeases()).map((l) => [l.udid, l]));
   const list = allDevices
     .filter((d) => showAll || d.available)
     .sort((a, b) => Number(b.state === "Booted") - Number(a.state === "Booted") || a.name.localeCompare(b.name));
 
   if (asJson) {
-    console.log(JSON.stringify(list.map((d) => ({ ...d, session: sessMap.get(d.udid) ?? null })), null, 2));
+    console.log(JSON.stringify(list.map((d) => ({ ...d, session: sessMap.get(d.udid) ?? null, heldBy: leaseMap.get(d.udid) ?? null })), null, 2));
     return 0;
   }
 
@@ -198,9 +202,29 @@ async function devicesCmd(flags: Record<string, string | boolean>): Promise<numb
     const sess = sessMap.get(d.udid);
     const status = `${dotBadge(d.state === "Booted", color)} ${d.state === "Booted" ? s.green(d.state) : s.dim(d.state)}`;
     const bridge = sess ? s.cyan(`${sess.bundleId} :${sess.port}`) : s.dim("-");
-    return [s.bold(d.name), d.runtime, status, bridge, s.dim(d.udid)];
+    const lease = leaseMap.get(d.udid);
+    const held = lease ? s.yellow(lease.label) : s.dim("-");
+    return [s.bold(d.name), d.runtime, status, bridge, held, s.dim(d.udid)];
   });
-  console.log(table(["Device", "Runtime", "State", "Bridge Session", "UDID"], rows, { color }));
+  console.log(table(["Device", "Runtime", "State", "Bridge Session", "Held by", "UDID"], rows, { color }));
+  return 0;
+}
+
+async function sessionsCmd(): Promise<number> {
+  const leases = await readLeases();
+  if (leases.length === 0) {
+    console.log("No simulator is held by an agent session.");
+    return 0;
+  }
+  for (const l of leases) console.log(`${l.name}: ${describeLease(l)}\n  ${l.cwd}`);
+  return 0;
+}
+
+async function releaseCmd(query: string | undefined): Promise<number> {
+  if (!query) throw new CommandError("Usage: axbridge release <device>");
+  const d = await resolveDevice(query);
+  const freed = await forceRelease(d.udid);
+  console.log(freed ? `released ${d.name} (was held by ${describeLease(freed)})` : `${d.name} was not held.`);
   return 0;
 }
 
@@ -329,6 +353,10 @@ export async function runCli(args: string[]): Promise<number> {
         return await setup(positional[0], flags);
       case "devices":
         return await devicesCmd(flags);
+      case "sessions":
+        return await sessionsCmd();
+      case "release":
+        return await releaseCmd(positional[0]);
       case "boot":
         return await trackedCli("boot", () => bootCmd(positional[0], flags), { device: positional[0] });
       case "screen":

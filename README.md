@@ -39,7 +39,7 @@ The agent answers with `tap "Wien Praterstern"` and gets the next screen back as
 
 **Reading and acting**
 - `screen` lists every visible element with kind, label, value, accessibility identifier, custom actions (`actions:[…]`) and position. Alerts, confirmation dialogs, sheets and popovers hide the screen below them, as they do for the user.
-- `tap` takes a label, part of one, `#3` from the last listing or `id:identifier`. It works on buttons, rows, tab bar items and SwiftUI text fields.
+- `tap` takes a label, part of one, `#3` from the last listing or `id:identifier`. It works on buttons, rows, tab bar items and SwiftUI text fields. An element without an accessibility action gets a touch at its centre; `x`/`y` touch any point and `duration` holds for a long press. Touches are delivered inside the app, so they also work with no simulator window open.
 - `type` inserts text into the focused field without the software keyboard, so umlauts, emoji and long strings arrive intact. `clear: true` empties the field first; `submit: true` presses Return/Search.
 - `action` triggers custom accessibility actions such as SwiftUI `.swipeActions` (`Delete`, `Pin`, …); `adjust` increments or decrements `Slider`, `Stepper` and `Picker` controls.
 - `wait_for` waits in-process for an element or text to appear or disappear without polling loops.
@@ -48,7 +48,7 @@ The agent answers with `tap "Wien Praterstern"` and gets the next screen back as
 
 **CLI, TUI & local analytics**
 - `npx axbridge-mcp tui` opens an interactive full-screen terminal UI with live Screen Inspector & Controller, Devices/Device Hub control, Local Analytics dashboard and Doctor checks.
-- Full CLI commands (exit code 2 when an element cannot be activated; `devices`, `boot`, `screen`, `tap`, `type`, `scroll`, `action`, `adjust`, `wait`, `back`, `go`, `logs`, `analytics`, `doctor`, `setup`) for scripting or debugging outside MCP.
+- Full CLI commands (exit code 2 when an element cannot be activated; `devices`, `sessions`, `release`, `boot`, `screen`, `tap`, `type`, `scroll`, `action`, `adjust`, `wait`, `back`, `go`, `logs`, `analytics`, `doctor`, `setup`) for scripting or debugging outside MCP.
 - Local, privacy-first analytics (`~/.cache/axbridge/analytics.jsonl`, off with `AXBRIDGE_NO_ANALYTICS=1`, never logs typed text, deep-link queries or screen contents) tracks latency, error rates, token savings and flags pain points (retry loops, `202 cannot activate`, `not_found` hotspots, screenshot overuse, noisy trees) via `analytics` or `axbridge analytics`.
 
 **Staying current**
@@ -59,12 +59,19 @@ The agent answers with `tap "Wien Praterstern"` and gets the next screen back as
 **Seeing**
 - `screenshot` returns a 500 px JPEG; `element` crops it to a single element. The full-resolution PNG is saved next to it for bug reports.
 - `screenshots` captures several simulators at once, for example one layout on three screen widths.
-- `record_start` / `record_stop` record an H.264 video; `compare` diffs the screen against a reference PNG and returns the share of changed pixels and a diff image.
+- `record_start` returns once the first frames are written, so the next tap is on video. `record_stop` can also make a GIF and a contact sheet of evenly spaced frames that the agent can look at (both need ffmpeg). `compare` diffs the screen against a reference PNG and returns the share of changed pixels and a diff image.
+
+**Several agents, several simulators**
+- The first call that changes a simulator reserves it for that agent session. Another session can still read the screen, but `install`, `launch`, `tap` and the rest fail with the name of the folder that holds it. A reservation ends when its session ends or after 20 minutes without a call.
+- `claim_device` gives a session its own simulator: a free one from the pool (`axbridge-<type>-N`) or a new one. With `from` and `bundleId` it installs the app from another simulator and copies its UserDefaults (or all its data with `copy: "data"`), so the new device skips onboarding. `copy_prefs` does the same between two existing simulators.
+- `build_and_run` with `devices` builds once and installs and launches on all of them at the same time. `fanout` runs one tool (`go`, `tap`, `screen`, `set_appearance` …) on several simulators in parallel.
+- `sessions` (and `axbridge sessions` in the terminal) shows which session holds which simulator, with folder, app and last activity. `release_device` gives a simulator back and shuts pool devices down; `axbridge release <device>` frees one a session left behind.
+- `launch` warns when the installed build is not the one the session put there, for example after a run from Xcode.
 
 **Devices, apps & logs**
 - `devices`, `boot` (opens **Device Hub** on Xcode 27+ or **Simulator.app** on older Xcode with `show: true`), `shutdown`, `create_device`. Several simulators run side by side, each with its own port and token.
 - `build_and_run` builds an Xcode scheme for the chosen simulator, installs it and launches it with the bridge. `install`, `launch`, `terminate`, `uninstall` and `logs` cover lifecycle and crash/console diagnostics.
-- `launch` takes extra arguments, environment variables and UserDefaults, and `reset: "fresh"` starts as after a clean install. That is enough to skip onboarding or seed test state.
+- `launch` takes extra arguments, environment variables and UserDefaults, and `reset: "fresh"` starts as after a clean install. UserDefaults are written into the app's own preferences in its container, so they persist across launches. That is enough to skip onboarding or seed test state.
 - `set_location`, `set_appearance`, `set_text_size` (Dynamic Type), `status_bar` (9:41), `permission` (grant camera, location … without the prompt) and `push`.
 
 ## Why text
@@ -102,7 +109,7 @@ In Xcode: *File › Add Package Dependencies…* → `https://github.com/jx-grxf
 `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/jx-grxf/axbridge", from: "0.2.0")
+.package(url: "https://github.com/jx-grxf/axbridge", from: "0.3.0")
 ```
 
 Start it once, as early as possible:
@@ -182,7 +189,8 @@ prompts closed.
 
 - Only what carries an accessibility label shows up as text. A missing label is also a
   VoiceOver bug, and the agent will notice it.
-- Swipe gestures, maps and drag and drop need a coordinate tool or a screenshot.
+- Swipes, pinches and drag and drop are not supported yet; single touches and long presses are.
+- Touches use private UIKit and IOKit calls, as KIF and EarlGrey do. They exist only in Debug builds in the Simulator and can break with a new iOS version; `tap` then says so.
 - iOS Simulator only. Devices, watchOS and macOS apps are not supported yet.
 
 ## Development

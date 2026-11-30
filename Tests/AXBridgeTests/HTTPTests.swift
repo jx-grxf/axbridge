@@ -143,4 +143,13 @@ final class HTTPTests: XCTestCase {
         XCTAssertEqual(ScreenText.oneLine("  a \r\n\n b  "), "a b")
         XCTAssertEqual(ScreenText.oneLine("\n"), "")
     }
+
+    func testTouchRequestParsing() {
+        XCTAssertEqual(TouchRequest.parse(#"{"x": 64, "y": 750}"#), TouchRequest(location: .point(x: 64, y: 750), duration: 0))
+        XCTAssertEqual(TouchRequest.parse(#"{"target": " Tür 12 ", "duration": 1.5}"#), TouchRequest(location: .target("Tür 12"), duration: 1.5))
+        XCTAssertEqual(TouchRequest.parse(#"{"x": 1, "y": 2, "duration": 99}"#)?.duration, 5)
+        XCTAssertNil(TouchRequest.parse(#"{"x": 1}"#))
+        XCTAssertNil(TouchRequest.parse(#"{"target": "  "}"#))
+        XCTAssertNil(TouchRequest.parse("64 750"))
+    }
 }

@@ -8,6 +8,8 @@ export interface Device {
   state: string;
   runtime: string;
   available: boolean;
+  /** Device type identifier, e.g. com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro */
+  type?: string;
 }
 
 export interface ViewerApp {
@@ -58,13 +60,13 @@ export async function openDeviceViewer(udid: string): Promise<ViewerApp> {
 
 export async function listDevices(): Promise<Device[]> {
   const raw = JSON.parse(await simctl(["list", "devices", "--json"])) as {
-    devices: Record<string, Array<{ udid: string; name: string; state: string; isAvailable: boolean }>>;
+    devices: Record<string, Array<{ udid: string; name: string; state: string; isAvailable: boolean; deviceTypeIdentifier?: string }>>;
   };
   const out: Device[] = [];
   for (const [runtimeId, list] of Object.entries(raw.devices)) {
     const runtime = runtimeId.replace("com.apple.CoreSimulator.SimRuntime.", "").replace(/-(\d+)-(\d+)$/, " $1.$2");
     for (const d of list) {
-      out.push({ udid: d.udid, name: d.name, state: d.state, runtime, available: d.isAvailable });
+      out.push({ udid: d.udid, name: d.name, state: d.state, runtime, available: d.isAvailable, type: d.deviceTypeIdentifier });
     }
   }
   return out;
@@ -124,7 +126,7 @@ export function logPredicate(opts: { bundleId?: string; process?: string; execut
 }
 
 /** The app's executable name; print and NSLog output carries it as the process, not the bundle id. */
-async function executableOf(udid: string, bundleId: string): Promise<string | undefined> {
+export async function executableOf(udid: string, bundleId: string): Promise<string | undefined> {
   try {
     const app = await simctl(["get_app_container", udid, bundleId]);
     return await run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", join(app, "Info.plist")]);

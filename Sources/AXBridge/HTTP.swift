@@ -193,4 +193,36 @@ public enum BridgeResponse {
         return Data((head + body).utf8)
     }
 }
+/// A touch at a point (`x`, `y` in screen points) or on an element (`target`), held for
+/// `duration` seconds; 0 is a tap.
+public struct TouchRequest: Equatable {
+    public enum Location: Equatable {
+        case point(x: Double, y: Double)
+        case target(String)
+    }
+
+    public let location: Location
+    public let duration: Double
+
+    private struct Payload: Decodable {
+        let x: Double?
+        let y: Double?
+        let target: String?
+        let duration: Double?
+    }
+
+    public static func parse(_ body: String) -> TouchRequest? {
+        guard let data = body.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+            return nil
+        }
+        let duration = max(0, min(payload.duration ?? 0, 5))
+        if let x = payload.x, let y = payload.y, x.isFinite, y.isFinite {
+            return TouchRequest(location: .point(x: x, y: y), duration: duration)
+        }
+        let target = payload.target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !target.isEmpty else { return nil }
+        return TouchRequest(location: .target(target), duration: duration)
+    }
+}
 #endif

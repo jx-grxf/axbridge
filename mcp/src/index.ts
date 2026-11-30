@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, writeFile, readdir, readFile, rm, stat } from "node:fs/promises";
+import { cp, mkdtemp, writeFile, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ChildProcess } from "node:child_process";
+import { basename, join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { background, flushStdio, run, simctl, sleep, CommandError } from "./exec.js";
+import { flushStdio, run, simctl, sleep, CommandError } from "./exec.js";
 import {
   listDevices,
   resolveDevice,
@@ -17,7 +16,11 @@ import {
   type Device,
 } from "./devices.js";
 import { newSession, sessionFor, listSessions, call } from "./bridge.js";
-import { screenshot, compare, OUTPUT_DIR } from "./images.js";
+import { acquire, annotate, describeLease, foreignLease, ownLeases, readLeases, release, releaseAllSync, OWNER } from "./leases.js";
+import { claim, isPoolDevice, shutdownPoolDevice } from "./pool.js";
+import { copyAppState, appBundle, installedBuild, wipeAppData, writeDefaults } from "./prefs.js";
+import { startRecording, stopRecording, stopAllRecordings } from "./record.js";
+import { screenshot, compare } from "./images.js";
 import { buildForSimulator, bundleIdOf } from "./build.js";
 import { VERSION, newerVersion, updateHint } from "./version.js";
 import {
@@ -50,7 +53,8 @@ Workflow: \`launch\` (or \`build_and_run\`) starts the app with the bridge and r
 Then use \`tap\`, \`type\`, \`scroll\`, \`action\`, \`adjust\`, \`wait_for\`, \`back\`, \`go\`; each returns the new screen as text, so \`screen\` is rarely needed.
 Targets for tap/action/adjust: exact or partial label/value text, "#3" (number from the last listing) or "id:identifier".
 Use \`screenshot\` only to judge visuals; pass \`element\` to crop to one element. Several devices can run at once:
-pass \`device\` (name, UDID or "booted") to every call.${latest ? `\n\n${updateHint(latest)}` : ""}`;
+pass \`device\` (name, UDID or "booted") to every call.
+Other agent sessions may use the same simulators. Call \`claim_device\` first to get one of your own (with \`from\` and \`bundleId\` it copies the app and its settings); a device another session holds is read-only for you.${latest ? `\n\n${updateHint(latest)}` : ""}`;
 
 const server = new McpServer({ name: "axbridge", version: VERSION }, { instructions: INSTRUCTIONS });
 let updateMentioned = false;
@@ -62,12 +66,17 @@ function text(t: string): ToolResult {
   return { content: [{ type: "text" as const, text: t }] };
 }
 
+const handlers = new Map<string, (args: Record<string, unknown>) => Promise<ToolResult>>();
+const toolShapes = new Map<string, z.ZodRawShape>();
+
 function tool<S extends z.ZodRawShape>(
   name: string,
   description: string,
   shape: S,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<ToolResult>,
 ) {
+  handlers.set(name, handler as (args: Record<string, unknown>) => Promise<ToolResult>);
+  toolShapes.set(name, shape);
   server.registerTool(name, { description, inputSchema: shape }, (async (args: z.infer<z.ZodObject<S>>) => {
     const start = Date.now();
     const recordArgs = args as Record<string, unknown>;
@@ -142,6 +151,19 @@ async function bootedDevice(query?: string): Promise<Device> {
   return d;
 }
 
+/** A device this session may change: leased to it, or free and leased now. */
+async function ownDevice(query?: string, opts: { boot?: boolean } = {}): Promise<Device> {
+  const d = await resolveDevice(query);
+  await acquire(d.udid, d.name);
+  if (opts.boot !== false) await ensureBooted(d);
+  return d;
+}
+
+async function readOnlyNote(d: Device): Promise<string> {
+  const lease = await foreignLease(d.udid);
+  return lease ? `\n\n(read only: ${d.name} is in use by another ${describeLease(lease)})` : "";
+}
+
 // MARK: Devices
 
 tool("devices", "List simulators with name, runtime, UDID and state. Booted ones first.", {
@@ -150,7 +172,13 @@ tool("devices", "List simulators with name, runtime, UDID and state. Booted ones
   const list = (await listDevices())
     .filter((d) => all || d.available)
     .sort((a, b) => Number(b.state === "Booted") - Number(a.state === "Booted") || a.name.localeCompare(b.name));
-  return text(list.map(describeDevice).join("\n") || "no simulators");
+  const leases = new Map((await readLeases()).map((l) => [l.udid, l]));
+  const line = (d: Device) => {
+    const lease = leases.get(d.udid);
+    const tag = !lease ? "" : lease.owner === OWNER ? " [yours]" : ` [in use: "${lease.label}"]`;
+    return describeDevice(d) + tag;
+  };
+  return text(list.map(line).join("\n") || "no simulators");
 });
 
 tool("boot", "Boot a simulator and wait until it is ready. Optionally open Device Hub or Simulator.app to watch.", {
@@ -166,13 +194,21 @@ tool("boot", "Boot a simulator and wait until it is ready. Optionally open Devic
   return text(`booted: ${describeDevice({ ...d, state: "Booted" })}${viewerNote}`);
 });
 
-tool("shutdown", 'Shut down a simulator, or every booted one with device "all".', { device }, async ({ device: query }) => {
+tool("shutdown", 'Shut down a simulator, or every booted one with device "all" (skips devices other sessions use).', { device }, async ({ device: query }) => {
   if (query === "all") {
-    await simctl(["shutdown", "all"]);
-    return text("all simulators shut down");
+    const others = new Map((await readLeases()).filter((l) => l.owner !== OWNER).map((l) => [l.udid, l]));
+    const booted = (await listDevices()).filter((d) => d.state === "Booted");
+    const skipped: string[] = [];
+    for (const d of booted) {
+      if (others.has(d.udid)) skipped.push(d.name);
+      else await simctl(["shutdown", d.udid]).catch(() => undefined);
+      await release(d.udid);
+    }
+    return text(skipped.length ? `shut down ${booted.length - skipped.length}; kept ${skipped.join(", ")} (in use by other sessions)` : "all simulators shut down");
   }
-  const d = await resolveDevice(query);
+  const d = await ownDevice(query, { boot: false });
   await simctl(["shutdown", d.udid]);
+  await release(d.udid);
   return text(`shut down: ${d.name}`);
 });
 
@@ -202,6 +238,29 @@ const launchShape = {
     .describe("UserDefaults to write before launch, e.g. to mark onboarding as done"),
 };
 
+/**
+ * Warns when the installed build is not the one this session installed, e.g. after a run from
+ * Xcode or another tool that does not go through axbridge.
+ */
+async function buildChangeNote(d: Device, bundleId: string): Promise<string> {
+  const lease = (await ownLeases()).find((l) => l.udid === d.udid);
+  const now = await installedBuild(d.udid, bundleId);
+  if (!lease || !now) return "";
+  const known = lease.bundleId === bundleId ? lease.build : undefined;
+  await annotate(d.udid, { bundleId, build: now });
+  if (!known || (known.mtimeMs === now.mtimeMs && known.size === now.size)) return "";
+  return `Note: the installed ${bundleId} on ${d.name} changed since this session last ran it (binary from ${new Date(now.mtimeMs).toLocaleTimeString()}). Rebuild with build_and_run if that is not your build.\n\n`;
+}
+
+async function isRunning(udid: string, bundleId: string): Promise<boolean> {
+  const jobs = await simctl(["spawn", udid, "launchctl", "list"]).catch(() => undefined);
+  return jobs === undefined || jobs.includes(`UIKitApplication:${bundleId}[`);
+}
+
+async function stampInstall(d: Device, bundleId: string): Promise<void> {
+  await annotate(d.udid, { bundleId, build: await installedBuild(d.udid, bundleId) });
+}
+
 async function launchApp(d: Device, bundleId: string, opts: {
   reset?: "keep" | "fresh"; args?: string[]; env?: Record<string, string>; defaults?: Record<string, string | number | boolean>;
 }): Promise<string> {
@@ -213,15 +272,11 @@ async function launchApp(d: Device, bundleId: string, opts: {
   for (const domain of ["com.apple.Preferences", "com.apple.keyboard.preferences"]) {
     await simctl(["spawn", d.udid, "defaults", "write", domain, "DidShowContinuousPathIntroduction", "-bool", "true"]);
   }
-  await simctl(["terminate", d.udid, bundleId]).catch(() => undefined);
-  if (opts.reset === "fresh") {
-    const data = await simctl(["get_app_container", d.udid, bundleId, "data"]);
-    await run("/bin/rm", ["-rf", join(data, "Library"), join(data, "Documents"), join(data, "tmp")]);
-  }
-  for (const [key, value] of Object.entries(opts.defaults ?? {})) {
-    const kind = typeof value === "boolean" ? "-bool" : typeof value === "number" ? (Number.isInteger(value) ? "-int" : "-float") : "-string";
-    await simctl(["spawn", d.udid, "defaults", "write", bundleId, key, kind, String(value)]);
-  }
+  // terminate on an app that is not running waits several seconds for nothing.
+  if (await isRunning(d.udid, bundleId)) await simctl(["terminate", d.udid, bundleId]).catch(() => undefined);
+  if (opts.reset === "fresh") await wipeAppData(d.udid, bundleId);
+  await writeDefaults(d.udid, bundleId, opts.defaults ?? {});
+  const note = await buildChangeNote(d, bundleId);
   const session = await newSession(d.udid, bundleId);
   const env: NodeJS.ProcessEnv = { ...process.env, SIMCTL_CHILD_AXBRIDGE_PORT: String(session.port), SIMCTL_CHILD_AXBRIDGE_TOKEN: session.token };
   for (const [k, v] of Object.entries(opts.env ?? {})) env[`SIMCTL_CHILD_${k}`] = v;
@@ -230,7 +285,7 @@ async function launchApp(d: Device, bundleId: string, opts: {
   while (Date.now() < deadline) {
     try {
       const reply = await call(session, "GET", "/screen", "", 2_000);
-      if (reply.status === 200 && !reply.text.startsWith("(empty")) return `${bundleId} running on ${d.name}\n\n${reply.text}`;
+      if (reply.status === 200 && !reply.text.startsWith("(empty")) return `${note}${bundleId} running on ${d.name}\n\n${reply.text}`;
     } catch {
       // still launching
     }
@@ -241,35 +296,47 @@ async function launchApp(d: Device, bundleId: string, opts: {
 
 tool("launch", "Launch an installed app with the bridge and return its first screen as text.", {
   bundleId: z.string(), ...launchShape,
-}, async ({ device: query, bundleId, ...opts }) => text(await launchApp(await bootedDevice(query), bundleId, opts)));
+}, async ({ device: query, bundleId, ...opts }) => text(await launchApp(await ownDevice(query), bundleId, opts)));
 
-tool("build_and_run", "Build an Xcode scheme for the simulator (Debug), install and launch it with the bridge.", {
+tool("build_and_run", "Build an Xcode scheme for the simulator (Debug), install and launch it with the bridge. Pass devices to build once and run on several simulators at the same time.", {
   project: z.string().optional().describe(".xcodeproj path"),
   workspace: z.string().optional().describe(".xcworkspace path"),
   scheme: z.string(),
   configuration: z.string().optional().describe("Default Debug; the bridge exists only in Debug"),
+  devices: z.array(z.string()).min(1).max(8).optional().describe("Several simulators; replaces device"),
   ...launchShape,
-}, async ({ device: query, project, workspace, scheme, configuration, ...opts }) => {
-  const d = await bootedDevice(query);
-  const built = await buildForSimulator({ project, workspace, scheme, udid: d.udid, configuration: configuration ?? "Debug" });
-  await simctl(["install", d.udid, built.appPath]);
-  return text(await launchApp(d, built.bundleId, opts));
+}, async ({ device: query, devices: queries, project, workspace, scheme, configuration, ...opts }) => {
+  const targets: Device[] = [];
+  for (const q of queries ?? [query]) targets.push(await ownDevice(q));
+  const built = await buildForSimulator({ project, workspace, scheme, udid: targets[0].udid, configuration: configuration ?? "Debug" });
+  const results = await Promise.all(targets.map(async (d) => {
+    try {
+      await simctl(["install", d.udid, built.appPath]);
+      await stampInstall(d, built.bundleId);
+      return await launchApp(d, built.bundleId, opts);
+    } catch (error) {
+      return `${d.name}: ${(error as Error).message}`;
+    }
+  }));
+  return text(targets.length === 1 ? results[0] : results.map((r, i) => `=== ${targets[i].name} ===\n${r}`).join("\n\n"));
 });
 
 tool("install", "Install a .app bundle built for the simulator.", { device, appPath: z.string() }, async ({ device: query, appPath }) => {
-  const d = await bootedDevice(query);
+  const d = await ownDevice(query);
   await simctl(["install", d.udid, appPath]);
-  return text(`installed ${await bundleIdOf(appPath)} on ${d.name}`);
+  const bundleId = await bundleIdOf(appPath);
+  await stampInstall(d, bundleId);
+  return text(`installed ${bundleId} on ${d.name}`);
 });
 
 tool("terminate", "Quit an app.", { device, bundleId: z.string() }, async ({ device: query, bundleId }) => {
-  const d = await resolveDevice(query);
+  const d = await ownDevice(query, { boot: false });
   await simctl(["terminate", d.udid, bundleId]);
   return text(`terminated ${bundleId}`);
 });
 
 tool("uninstall", "Remove an app and its data.", { device, bundleId: z.string() }, async ({ device: query, bundleId }) => {
-  const d = await resolveDevice(query);
+  const d = await ownDevice(query, { boot: false });
   await simctl(["uninstall", d.udid, bundleId]);
   return text(`uninstalled ${bundleId}`);
 });
@@ -281,26 +348,48 @@ async function bridgeCall(
   method: "GET" | "POST",
   path: string,
   body = "",
-  opts: { timeoutMs?: number; headers?: Record<string, string> } = {},
+  opts: { timeoutMs?: number; headers?: Record<string, string>; read?: boolean } = {},
 ): Promise<ToolResult> {
-  const d = await resolveDevice(query);
+  const d = opts.read ? await resolveDevice(query) : await ownDevice(query, { boot: false });
   const reply = await call(await sessionFor(d.udid), method, path, body, opts.timeoutMs, opts.headers);
   if (reply.status === 202) {
-    return {
-      content: [{ type: "text" as const, text: `${reply.text}\n(Use a coordinate tap from another tool for this element.)` }],
-      _cannotActivate: true,
-    };
+    return { content: [{ type: "text" as const, text: reply.text }], _cannotActivate: true };
   }
   if (reply.status >= 400) throw new CommandError(reply.text);
-  return text(reply.text);
+  return text(opts.read ? reply.text + (await readOnlyNote(d)) : reply.text);
 }
 
 tool("screen", "The current screen as text: number, kind, label = value, id, actions, centre point.", { device },
-  ({ device: q }) => bridgeCall(q, "GET", "/screen"));
+  ({ device: q }) => bridgeCall(q, "GET", "/screen", "", { read: true }));
 
-tool("tap", 'Activate an element by text, "#n" from the last listing or "id:identifier". Returns the new screen.', {
-  target: z.string(), device,
-}, ({ target, device: q }) => bridgeCall(q, "POST", "/tap", target));
+tool("tap", 'Activate an element by text, "#n" from the last listing or "id:identifier", or touch a point with x and y (screen points, as in the listing). Elements that cannot be activated are touched at their centre. Returns the new screen.', {
+  target: z.string().optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  duration: z.number().min(0).max(5).optional().describe("Seconds to hold, for a long press"),
+  device,
+}, async ({ target, x, y, duration, device: q }) => {
+  const touch = (body: object) =>
+    bridgeCall(q, "POST", "/touch", JSON.stringify(body), { headers: { "Content-Type": "application/json" } }).catch((error: Error) => {
+      if (/^GET \/screen/.test(error.message)) {
+        throw new CommandError("The app's AXBridge package is older than 0.3.0 and cannot touch points or long-press. Raise it to 0.3.0 and rebuild.");
+      }
+      throw error;
+    });
+  if (x !== undefined && y !== undefined) return touch({ x, y, duration: duration ?? 0 });
+  if (!target) throw new CommandError("Pass target, or x and y.");
+  if (duration) return touch({ target, duration });
+  try {
+    return await bridgeCall(q, "POST", "/tap", target);
+  } catch (error) {
+    // Content that is still loading: give it a moment instead of making the agent retry.
+    if (!/^not found:/.test((error as Error).message) || /^#\d+$/.test(target)) throw error;
+    await bridgeCall(q, "POST", "/wait", JSON.stringify({ target, state: "appear", timeoutMs: 2_000 }), {
+      timeoutMs: 7_000, headers: { "Content-Type": "application/json" }, read: true,
+    }).catch(() => undefined);
+    return bridgeCall(q, "POST", "/tap", target);
+  }
+});
 
 tool("type", "Insert text into the focused field (tap it first). No keyboard needed; any characters work.", {
   text: z.string(),
@@ -365,7 +454,7 @@ tool("wait_for", "Wait for an element or text to appear or disappear on screen."
     "POST",
     "/wait",
     JSON.stringify({ target, state: state ?? "appear", timeoutMs: waitMs }),
-    { timeoutMs: waitMs + 5_000, headers: { "Content-Type": "application/json" } },
+    { timeoutMs: waitMs + 5_000, headers: { "Content-Type": "application/json" }, read: true },
   );
 });
 
@@ -393,13 +482,13 @@ tool("logs", "Read recent simulator logs for an app or process (crashes, console
 tool("set_location", "Set the simulated GPS position.", {
   latitude: z.number(), longitude: z.number(), device,
 }, async ({ latitude, longitude, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   await simctl(["location", d.udid, "set", `${latitude},${longitude}`]);
   return text(`location ${latitude},${longitude} on ${d.name}`);
 });
 
 tool("set_appearance", "Switch light or dark mode.", { mode: z.enum(["light", "dark"]), device }, async ({ mode, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   await simctl(["ui", d.udid, "appearance", mode]);
   return text(`${mode} mode on ${d.name}`);
 });
@@ -413,7 +502,7 @@ const TEXT_SIZES = [
 tool("set_text_size", "Set Dynamic Type. large is the default; accessibility-* are the largest.", {
   size: z.enum(TEXT_SIZES), device,
 }, async ({ size, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   await simctl(["ui", d.udid, "content_size", size]);
   return text(`text size ${size} on ${d.name}`);
 });
@@ -421,7 +510,7 @@ tool("set_text_size", "Set Dynamic Type. large is the default; accessibility-* a
 tool("status_bar", "Clean status bar for screenshots (9:41, full battery and signal), or clear the override.", {
   clear: z.boolean().optional(), time: z.string().optional().describe('Default "9:41"'), device,
 }, async ({ clear, time, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   if (clear) {
     await simctl(["status_bar", d.udid, "clear"]);
     return text("status bar override cleared");
@@ -438,7 +527,7 @@ tool("permission", "Grant, revoke or reset a privacy permission without the syst
     "media-library", "microphone", "motion", "reminders", "siri", "camera", "notifications"]),
   device,
 }, async ({ bundleId, action, service, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   await simctl(["privacy", d.udid, action, service, bundleId]);
   return text(`${action} ${service} for ${bundleId}`);
 });
@@ -446,7 +535,7 @@ tool("permission", "Grant, revoke or reset a privacy permission without the syst
 tool("push", "Deliver a push notification payload to the app.", {
   bundleId: z.string(), payload: z.record(z.string(), z.unknown()).describe('APNs JSON, e.g. {"aps":{"alert":"Hello"}}'), device,
 }, async ({ bundleId, payload, device: q }) => {
-  const d = await bootedDevice(q);
+  const d = await ownDevice(q);
   const dir = await mkdtemp(join(tmpdir(), "axbridge-push-"));
   try {
     const file = join(dir, "payload.json");
@@ -490,35 +579,25 @@ tool("screenshots", "The same moment on several simulators, e.g. to compare layo
   return { content };
 });
 
-const recordings = new Map<string, { process: ChildProcess; path: string }>();
-process.on("exit", () => {
-  for (const rec of recordings.values()) rec.process.kill("SIGINT");
+tool("record_start", "Start a screen recording (H.264 .mov). Returns once frames are being written.", { device }, async ({ device: q }) => {
+  const d = await ownDevice(q);
+  return text(`recording ${d.name} → ${await startRecording(d.udid, d.name)}`);
 });
 
-tool("record_start", "Start a screen recording (H.264 .mov).", { device }, async ({ device: q }) => {
-  const d = await bootedDevice(q);
-  if (recordings.has(d.udid)) throw new CommandError(`Already recording ${d.name}`);
-  await mkdir(OUTPUT_DIR, { recursive: true });
-  const path = join(OUTPUT_DIR, `${d.name.replace(/\W+/g, "-")}-${Date.now()}.mov`);
-  const process = background("xcrun", ["simctl", "io", d.udid, "recordVideo", "--codec=h264", "--force", path]);
-  recordings.set(d.udid, { process, path });
-  return text(`recording ${d.name} → ${path}`);
-});
-
-tool("record_stop", "Stop the recording and return the file path.", { device }, async ({ device: q }) => {
+tool("record_stop", "Stop the recording. gif makes a small GIF, frames returns that many evenly spaced frames as one image (needs ffmpeg).", {
+  gif: z.boolean().optional(),
+  frames: z.number().int().min(2).max(16).optional().describe("Number of frames in the contact sheet"),
+  device,
+}, async ({ gif, frames, device: q }) => {
   const d = await resolveDevice(q);
-  const rec = recordings.get(d.udid);
-  if (!rec) throw new CommandError(`No recording running on ${d.name}`);
-  recordings.delete(d.udid);
-  const finished = rec.process.exitCode !== null || rec.process.signalCode !== null;
-  if (!finished) {
-    const exited = new Promise((r) => rec.process.once("exit", r));
-    rec.process.kill("SIGINT");
-    await Promise.race([exited, sleep(15_000)]);
-  }
-  const saved = await stat(rec.path).then((s) => s.size > 0, () => false);
-  if (!saved) throw new CommandError(`The recording on ${d.name} produced no file. Is the simulator booted?`);
-  return text(`saved ${rec.path}`);
+  const r = await stopRecording(d.udid, d.name, { gif, frames });
+  const lines = [`saved ${r.path}`];
+  if (r.gif) lines.push(`gif ${r.gif}`);
+  if (r.sheet) lines.push(`frames ${r.sheet.path}`);
+  if (r.note) lines.push(r.note);
+  const content: Content[] = [{ type: "text", text: lines.join("\n") }];
+  if (r.sheet) content.push({ type: "image", data: r.sheet.data, mimeType: "image/jpeg" });
+  return { content };
 });
 
 tool("compare", "Pixel-compare the current screen (or an image file) with a reference PNG. Returns the share of differing pixels and a diff image.", {
@@ -534,6 +613,108 @@ tool("compare", "Pixel-compare the current screen (or an image file) with a refe
   }
   const result = await compare(actualPath, reference, threshold ?? 0.1);
   return text(`${result.diffPercent}% of pixels differ (${result.diffPixels}). Diff image: ${result.diffImage}`);
+});
+
+// MARK: Sharing simulators between sessions
+
+tool("claim_device", "Reserve a simulator for this session so no other session installs over your app. Without device it takes a free pool simulator (axbridge-<type>-N) or creates one; the first boot of a new one takes a minute or two. from copies the app and its settings from another simulator, so a new device skips onboarding.", {
+  device: z.string().optional().describe("A specific simulator; force takes it over from another session"),
+  type: z.string().optional().describe('Device type for a free or new simulator, e.g. "iPhone 17 Pro"; defaults to the type of from'),
+  from: z.string().optional().describe("Simulator to copy the app and its state from"),
+  bundleId: z.string().optional().describe("App to copy from the source simulator"),
+  copy: z.enum(["prefs", "data"]).optional().describe("prefs (default): UserDefaults only; data: Documents and Library too"),
+  force: z.boolean().optional(),
+}, async ({ device: query, type, from, bundleId, copy, force }) => {
+  const source = from ? await resolveDevice(from) : undefined;
+  if (bundleId && !source) throw new CommandError("bundleId needs from: the simulator to copy the app from.");
+  const { device: d, how } = await claim({ device: query, type, from: source, force });
+  const lines = [`${d.name} ${d.udid} (${how}) is yours. Pass device "${d.name}" to every call.`];
+  if (source && bundleId) {
+    lines.push(await cloneApp(source, d, bundleId, copy ?? "prefs"));
+  }
+  return text(lines.join("\n"));
+});
+
+async function cloneApp(source: Device, target: Device, bundleId: string, scope: "prefs" | "data"): Promise<string> {
+  const app = await appBundle(source.udid, bundleId);
+  if (!app) throw new CommandError(`${bundleId} is not installed on ${source.name}.`);
+  const sourceBuild = await installedBuild(source.udid, bundleId);
+  const targetBuild = await installedBuild(target.udid, bundleId);
+  const installed = !targetBuild || targetBuild.size !== sourceBuild?.size || targetBuild.mtimeMs !== sourceBuild?.mtimeMs;
+  if (installed) {
+    // simctl refuses a bundle inside another simulator's container ("Failed to create promise").
+    const dir = await mkdtemp(join(tmpdir(), "axbridge-app-"));
+    try {
+      const copy = join(dir, basename(app));
+      await cp(app, copy, { recursive: true });
+      await simctl(["install", target.udid, copy]);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await stampInstall(target, bundleId);
+  }
+  const copied = await copyAppState(source.udid, target.udid, bundleId, scope);
+  return `${installed ? "installed" : "kept"} ${bundleId} from ${source.name}; copied ${copied.join(", ") || "nothing (no saved state)"}. Start it with launch.`;
+}
+
+tool("copy_prefs", "Copy an app's UserDefaults (or all its data) from one simulator to another, e.g. to skip onboarding on a fresh device. Installs the app on the target if it is missing.", {
+  bundleId: z.string(),
+  from: z.string().describe("Source simulator"),
+  device: z.string().optional().describe("Target simulator"),
+  copy: z.enum(["prefs", "data"]).optional().describe("prefs (default) or data"),
+}, async ({ bundleId, from, device: q, copy }) => {
+  const source = await resolveDevice(from);
+  const target = await ownDevice(q);
+  if (source.udid === target.udid) throw new CommandError("from and device are the same simulator.");
+  return text(await cloneApp(source, target, bundleId, copy ?? "prefs"));
+});
+
+tool("release_device", "Give a reserved simulator back (all of this session's when device is omitted). Pool simulators (axbridge-*) shut down.", {
+  device: z.string().optional(),
+}, async ({ device: q }) => {
+  const mine = await ownLeases();
+  const targets = q ? [await resolveDevice(q)].filter((d) => mine.some((l) => l.udid === d.udid)) : mine.map((l) => ({ udid: l.udid, name: l.name }));
+  if (targets.length === 0) return text(q ? `${q} is not reserved by this session.` : "This session holds no simulators.");
+  for (const d of targets) {
+    await release(d.udid);
+    await shutdownPoolDevice(d, true);
+  }
+  return text(`released ${targets.map((d) => d.name + (isPoolDevice(d) ? " (shut down)" : "")).join(", ")}`);
+});
+
+tool("sessions", "Which session holds which simulator: folder, app, last activity.", {}, async () => {
+  const leases = await readLeases();
+  if (leases.length === 0) return text("No simulator is reserved.");
+  const now = Date.now();
+  return text(leases.map((l) => {
+    const who = l.owner === OWNER ? "this session" : `"${l.label}" (pid ${l.pid})`;
+    const idle = Math.round((now - l.lastActive) / 60_000);
+    const build = l.build ? `, build ${new Date(l.build.mtimeMs).toLocaleTimeString()}` : "";
+    return `${l.name}: ${who}${l.bundleId ? `, ${l.bundleId}` : ""}${build}, active ${idle} min ago`;
+  }).join("\n"));
+});
+
+const FANOUT_TOOLS = ["launch", "screen", "tap", "type", "scroll", "back", "go", "wait_for", "action", "adjust", "terminate",
+  "set_appearance", "set_text_size", "set_location", "status_bar", "permission"] as const;
+
+tool("fanout", "Run one tool on several simulators at the same time and return each result, e.g. go to the same deep link on 13 mini, 17 and Pro Max.", {
+  tool: z.enum(FANOUT_TOOLS),
+  args: z.record(z.string(), z.unknown()).optional().describe("Arguments for the tool, without device"),
+  devices: z.array(z.string()).min(1).max(8),
+}, async ({ tool: name, args, devices: queries }) => {
+  const handler = handlers.get(name);
+  if (!handler) throw new CommandError(`Unknown tool ${name}`);
+  const parsed = z.object((toolShapes.get(name) ?? {}) as z.ZodRawShape).safeParse({ ...args });
+  if (!parsed.success) throw new CommandError(`Arguments for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  const results = await Promise.all(queries.map(async (q) => {
+    try {
+      const r = await handler({ ...parsed.data, device: q });
+      return r.content.filter((c): c is { type: "text"; text: string } => c.type === "text").map((c) => c.text).join("\n");
+    } catch (error) {
+      return `error: ${(error as Error).message}`;
+    }
+  }));
+  return text(queries.map((q, i) => `=== ${q} ===\n${results[i]}`).join("\n\n"));
 });
 
 // MARK: Analytics & Updates
@@ -597,6 +778,20 @@ tool("update", "Check for a newer axbridge, preload it for npx and list where th
   }
   return text(lines.join("\n"));
 });
+
+let exiting = false;
+function shutdownSession(): void {
+  if (exiting) return;
+  exiting = true;
+  stopAllRecordings();
+  for (const lease of releaseAllSync()) shutdownPoolDevice(lease);
+}
+process.on("exit", shutdownSession);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.on(signal, () => process.exit(0));
+}
+// The client closing stdin is how most agents end a stdio server.
+process.stdin.on("end", () => process.exit(0));
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

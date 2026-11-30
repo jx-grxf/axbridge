@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { simctl, CommandError } from "./exec.js";
 import { listDevices, ensureBooted, pickDevice, type Device } from "./devices.js";
-import { acquire, LeaseError, OWNER, readLeases, type Lease } from "./leases.js";
+import { acquire, createLeased, LeaseError, OWNER, readLeases, type Lease } from "./leases.js";
 
 export const POOL_PREFIX = "axbridge-";
 
@@ -112,9 +112,11 @@ export async function claim(opts: { device?: string; type?: string; from?: Devic
   }
 
   const chosen = type ?? (await resolveType("iPhone 17"));
-  const name = nextPoolName(devices.map((d) => d.name), chosen.name);
-  const udid = (await simctl(["create", name, chosen.identifier, await newestIosRuntime()])).trim();
-  await acquire(udid, name);
+  const runtime = await newestIosRuntime();
+  const { udid, name } = await createLeased(async () => {
+    const name = nextPoolName((await listDevices()).map((d) => d.name), chosen.name);
+    return { udid: (await simctl(["create", name, chosen.identifier, runtime])).trim(), name };
+  });
   const created: Device = { udid, name, state: "Shutdown", runtime: "iOS", available: true, type: chosen.identifier };
   await ensureBooted(created);
   return { device: { ...created, state: "Booted" }, how: "created" };

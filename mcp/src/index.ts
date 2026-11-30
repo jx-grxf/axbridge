@@ -16,7 +16,7 @@ import {
   type Device,
 } from "./devices.js";
 import { newSession, sessionFor, listSessions, call } from "./bridge.js";
-import { acquire, annotate, describeLease, foreignLease, ownLeases, readLeases, release, releaseAllSync, OWNER } from "./leases.js";
+import { type BuildStamp, acquire, annotate, touchOwn, describeLease, foreignLease, ownLeases, readLeases, release, releaseAllSync, OWNER } from "./leases.js";
 import { claim, isPoolDevice, shutdownPoolDevice } from "./pool.js";
 import { copyAppState, appBundle, installedBuild, wipeAppData, writeDefaults } from "./prefs.js";
 import { startRecording, stopRecording, stopAllRecordings } from "./record.js";
@@ -66,7 +66,8 @@ function text(t: string): ToolResult {
   return { content: [{ type: "text" as const, text: t }] };
 }
 
-const handlers = new Map<string, (args: Record<string, unknown>) => Promise<ToolResult>>();
+type Wrapped = (args: Record<string, unknown>) => Promise<{ content: Content[]; isError?: boolean }>;
+const handlers = new Map<string, Wrapped>();
 const toolShapes = new Map<string, z.ZodRawShape>();
 
 function tool<S extends z.ZodRawShape>(
@@ -75,9 +76,8 @@ function tool<S extends z.ZodRawShape>(
   shape: S,
   handler: (args: z.infer<z.ZodObject<S>>) => Promise<ToolResult>,
 ) {
-  handlers.set(name, handler as (args: Record<string, unknown>) => Promise<ToolResult>);
   toolShapes.set(name, shape);
-  server.registerTool(name, { description, inputSchema: shape }, (async (args: z.infer<z.ZodObject<S>>) => {
+  const wrapped = async (args: z.infer<z.ZodObject<S>>) => {
     const start = Date.now();
     const recordArgs = args as Record<string, unknown>;
     const deviceArg = typeof recordArgs.device === "string" ? recordArgs.device : undefined;
@@ -136,7 +136,9 @@ function tool<S extends z.ZodRawShape>(
       });
       return { content: [{ type: "text" as const, text: message }], isError: true };
     }
-  }) as never);
+  };
+  handlers.set(name, wrapped as unknown as Wrapped);
+  server.registerTool(name, { description, inputSchema: shape }, wrapped as never);
 }
 
 const device = z.string().optional().describe('Simulator name, UDID or "booted" (default). Required when several are booted.');
@@ -160,6 +162,7 @@ async function ownDevice(query?: string, opts: { boot?: boolean } = {}): Promise
 }
 
 async function readOnlyNote(d: Device): Promise<string> {
+  await touchOwn(d.udid).catch(() => undefined);
   const lease = await foreignLease(d.udid);
   return lease ? `\n\n(read only: ${d.name} is in use by another ${describeLease(lease)})` : "";
 }
@@ -248,8 +251,13 @@ async function buildChangeNote(d: Device, bundleId: string): Promise<string> {
   if (!lease || !now) return "";
   const known = lease.bundleId === bundleId ? lease.build : undefined;
   await annotate(d.udid, { bundleId, build: now });
-  if (!known || (known.mtimeMs === now.mtimeMs && known.size === now.size)) return "";
+  if (!known || sameBuild(known, now)) return "";
   return `Note: the installed ${bundleId} on ${d.name} changed since this session last ran it (binary from ${new Date(now.mtimeMs).toLocaleTimeString()}). Rebuild with build_and_run if that is not your build.\n\n`;
+}
+
+function sameBuild(a: BuildStamp | undefined, b: BuildStamp | undefined): boolean {
+  if (!a || !b) return false;
+  return a.hash && b.hash ? a.hash === b.hash : a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
 async function isRunning(udid: string, bundleId: string): Promise<boolean> {
@@ -475,6 +483,7 @@ tool("logs", "Read recent simulator logs for an app or process (crashes, console
 }, async ({ bundleId, process: proc, seconds, lines, device: q }) => {
   const d = await resolveDevice(q);
   const activeBundle = !bundleId && !proc ? (await listSessions()).find((s) => s.udid === d.udid)?.bundleId : bundleId;
+  await touchOwn(d.udid).catch(() => undefined);
   const output = await readSimulatorLogs(d.udid, { bundleId: activeBundle, process: proc, seconds, lines });
   return text(output);
 });
@@ -563,6 +572,7 @@ tool("screenshot", "Screenshot as a small JPEG for visual checks. element crops 
     const [x, y, w, h, scale] = reply.text.split(" ").map(Number);
     crop = { x, y, w, h, scale };
   }
+  await touchOwn(d.udid).catch(() => undefined);
   const shot = await screenshot(d.udid, { name, width: width ?? 500, crop });
   return { content: [{ type: "image", data: shot.data, mimeType: "image/jpeg" }, { type: "text", text: `full: ${shot.full}` }] };
 });
@@ -640,7 +650,7 @@ async function cloneApp(source: Device, target: Device, bundleId: string, scope:
   if (!app) throw new CommandError(`${bundleId} is not installed on ${source.name}.`);
   const sourceBuild = await installedBuild(source.udid, bundleId);
   const targetBuild = await installedBuild(target.udid, bundleId);
-  const installed = !targetBuild || targetBuild.size !== sourceBuild?.size || targetBuild.mtimeMs !== sourceBuild?.mtimeMs;
+  const installed = !sameBuild(sourceBuild, targetBuild);
   if (installed) {
     // simctl refuses a bundle inside another simulator's container ("Failed to create promise").
     const dir = await mkdtemp(join(tmpdir(), "axbridge-app-"));
@@ -707,12 +717,9 @@ tool("fanout", "Run one tool on several simulators at the same time and return e
   const parsed = z.object((toolShapes.get(name) ?? {}) as z.ZodRawShape).safeParse({ ...args });
   if (!parsed.success) throw new CommandError(`Arguments for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
   const results = await Promise.all(queries.map(async (q) => {
-    try {
-      const r = await handler({ ...parsed.data, device: q });
-      return r.content.filter((c): c is { type: "text"; text: string } => c.type === "text").map((c) => c.text).join("\n");
-    } catch (error) {
-      return `error: ${(error as Error).message}`;
-    }
+    const r = await handler({ ...parsed.data, device: q });
+    const out = r.content.filter((c): c is { type: "text"; text: string } => c.type === "text").map((c) => c.text).join("\n");
+    return r.isError ? `error: ${out}` : out;
   }));
   return text(queries.map((q, i) => `=== ${q} ===\n${results[i]}`).join("\n\n"));
 });

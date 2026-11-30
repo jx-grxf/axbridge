@@ -1,4 +1,6 @@
-import { cp, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import type { BuildStamp } from "./leases.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run, simctl, CommandError } from "./exec.js";
@@ -46,27 +48,34 @@ export async function writeDefaults(udid: string, bundleId: string, values: Reco
  * Deleting the files alone is not enough: cfprefsd keeps the old values cached and writes them
  * back the next time the app touches its defaults.
  */
-export async function wipeAppData(udid: string, bundleId: string): Promise<void> {
-  const container = await dataContainer(udid, bundleId);
+async function clearPrefs(udid: string, container: string): Promise<void> {
   const prefsDir = join(container, "Library", "Preferences");
   const plists = await readdir(prefsDir).catch(() => [] as string[]);
   for (const file of plists.filter((f) => f.endsWith(".plist"))) {
     await simctl(["spawn", udid, "defaults", "delete", join(prefsDir, file.replace(/\.plist$/, ""))]).catch(() => undefined);
+    await rm(join(prefsDir, file), { force: true });
   }
+}
+
+export async function wipeAppData(udid: string, bundleId: string): Promise<void> {
+  const container = await dataContainer(udid, bundleId);
+  await clearPrefs(udid, container);
   await run("/bin/rm", ["-rf", join(container, "Library"), join(container, "Documents"), join(container, "tmp")]);
 }
 
 export type CopyScope = "prefs" | "data";
 
 /**
- * Copies an app's state between simulators. "prefs" copies Library/Preferences, "data" also
- * Documents and the rest of Library (without Caches). The target app must not be running.
+ * Copies an app's state between simulators. "prefs" replaces only the UserDefaults; "data"
+ * replaces Documents and Library (without Caches) as well.
  */
 export async function copyAppState(fromUdid: string, toUdid: string, bundleId: string, scope: CopyScope): Promise<string[]> {
   const source = await dataContainer(fromUdid, bundleId);
   const target = await dataContainer(toUdid, bundleId);
   await simctl(["terminate", toUdid, bundleId]).catch(() => undefined);
-  await wipeAppData(toUdid, bundleId);
+  // prefs leaves the target's documents and databases alone and replaces only its UserDefaults.
+  if (scope === "data") await wipeAppData(toUdid, bundleId);
+  else await clearPrefs(toUdid, target);
   const copied: string[] = [];
   const skip = [join(source, "Library", "Caches"), join(source, "Library", "Preferences")];
   if (scope === "data") {
@@ -94,18 +103,30 @@ export async function copyAppState(fromUdid: string, toUdid: string, bundleId: s
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
   }
   if (plists.length) copied.push(`Library/Preferences (${plists.length} plist${plists.length === 1 ? "" : "s"})`);
-  await rm(join(target, "Library", "Caches"), { recursive: true, force: true }).catch(() => undefined);
   return copied;
 }
 
-/** Size and time of the installed executable; a different build or a reinstall changes both. */
-export async function installedBuild(udid: string, bundleId: string): Promise<{ mtimeMs: number; size: number } | undefined> {
+/**
+ * Identifies the installed build by content. Debug builds keep the app's code in
+ * <App>.debug.dylib next to a small stub executable, so both are hashed.
+ */
+export async function installedBuild(udid: string, bundleId: string): Promise<BuildStamp | undefined> {
   const app = await appBundle(udid, bundleId);
   if (!app) return undefined;
   try {
     const exe = await run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleExecutable", join(app, "Info.plist")]);
-    const s = await stat(join(app, exe));
-    return { mtimeMs: Math.round(s.mtimeMs), size: s.size };
+    const hash = createHash("sha1");
+    let size = 0;
+    let mtimeMs = 0;
+    for (const file of [exe, `${exe}.debug.dylib`]) {
+      const path = join(app, file);
+      const info = await stat(path).catch(() => undefined);
+      if (!info) continue;
+      hash.update(await readFile(path));
+      size += info.size;
+      mtimeMs = Math.max(mtimeMs, Math.round(info.mtimeMs));
+    }
+    return size ? { mtimeMs, size, hash: hash.digest("hex").slice(0, 16) } : undefined;
   } catch {
     return undefined;
   }

@@ -20,15 +20,33 @@ enum TouchSynthesizer {
         }
     }
 
+    private static let touchSelectors = [
+        "setWindow:", "setView:", "setTapCount:", "setPhase:", "_setLocationInWindow:resetPrevious:", "setTimestamp:", "_setHidEvent:",
+    ]
+    private static let eventSelectors = ["_clearTouches", "_setHIDEvent:", "_addTouch:forDelayedDelivery:"]
+
+    /// `point` is in screen coordinates, as the listing reports them.
     static func tap(at point: CGPoint, hold seconds: Double = 0) async throws {
         try HID.load()
         guard let window = window(at: point) else { throw Failure.noWindow(point) }
-        let location = window.convert(point, from: nil)
+        let location = window.convert(point, from: screenSpace(of: window))
+        // Everything is checked before the touch begins: a touch that begins and never ends
+        // leaves buttons highlighted and gesture recognizers stuck.
         let touch = try makeTouch(at: location, in: window)
-        try send(touch, phase: .began, at: location)
+        _ = try touchesEvent(for: window)
+        try send(touch, phase: .began, at: location, screen: point)
         let hold = max(seconds, 0.05)
         try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
-        try send(touch, phase: .ended, at: location)
+        do {
+            try send(touch, phase: .ended, at: location, screen: point)
+        } catch {
+            try? send(touch, phase: .cancelled, at: location, screen: point)
+            throw error
+        }
+    }
+
+    private static func screenSpace(of window: UIWindow) -> UICoordinateSpace {
+        window.windowScene?.screen.coordinateSpace ?? window.screen.coordinateSpace
     }
 
     /// The topmost visible window that has a view under the point.
@@ -39,13 +57,31 @@ enum TouchSynthesizer {
             .filter { !$0.isHidden && $0.alpha > 0.01 && $0.isUserInteractionEnabled }
             .sorted { $0.windowLevel.rawValue > $1.windowLevel.rawValue }
         return windows.first { window in
-            let local = window.convert(point, from: nil)
+            let local = window.convert(point, from: screenSpace(of: window))
             return window.bounds.contains(local) && window.hitTest(local, with: nil) != nil
         }
     }
 
+    private static func touchesEvent(for window: UIWindow) throws -> UIEvent {
+        let app = UIApplication.shared
+        let event: UIEvent?
+        if app.responds(to: Selector(("_touchesEventForWindow:"))) {
+            event = app.perform(Selector(("_touchesEventForWindow:")), with: window)?.takeUnretainedValue() as? UIEvent
+        } else {
+            event = app.perform(Selector(("_touchesEvent")))?.takeUnretainedValue() as? UIEvent
+        }
+        guard let event else { throw Failure.unavailable("_touchesEvent") }
+        for name in eventSelectors where !event.responds(to: Selector((name))) {
+            throw Failure.unavailable(name)
+        }
+        return event
+    }
+
     private static func makeTouch(at location: CGPoint, in window: UIWindow) throws -> UITouch {
         let touch = UITouch()
+        for name in touchSelectors where !touch.responds(to: Selector((name))) {
+            throw Failure.unavailable(name)
+        }
         let view = window.hitTest(location, with: nil)
         try call(touch, "setWindow:", object: window)
         try call(touch, "setView:", object: view)
@@ -66,31 +102,26 @@ enum TouchSynthesizer {
         return touch
     }
 
-    private static func send(_ touch: UITouch, phase: UITouch.Phase, at location: CGPoint) throws {
+    private static func send(_ touch: UITouch, phase: UITouch.Phase, at location: CGPoint, screen: CGPoint) throws {
         let now = ProcessInfo.processInfo.systemUptime
         try call(touch, "setPhase:", int: phase.rawValue)
         try call(touch, "_setLocationInWindow:resetPrevious:", point: location, bool: phase == .began)
         try call(touch, "setTimestamp:", double: now)
 
-        let hid = HID.event(at: location, touching: phase != .ended)
+        // The digitizer reports screen coordinates; the touch carries window coordinates.
+        let hid = HID.event(at: screen, touching: phase == .began || phase == .moved || phase == .stationary)
         defer { HID.release(hid) }
         try call(touch, "_setHidEvent:", pointer: hid)
 
-        let app = UIApplication.shared
-        let event: UIEvent?
-        if let window = touch.window, app.responds(to: Selector(("_touchesEventForWindow:"))) {
-            event = app.perform(Selector(("_touchesEventForWindow:")), with: window)?.takeUnretainedValue() as? UIEvent
-        } else {
-            event = app.perform(Selector(("_touchesEvent")))?.takeUnretainedValue() as? UIEvent
-        }
-        guard let event else { throw Failure.unavailable("_touchesEvent") }
+        guard let window = touch.window else { throw Failure.unavailable("UITouch.window") }
+        let event = try touchesEvent(for: window)
         try call(event, "_clearTouches")
         try call(event, "_setHIDEvent:", pointer: hid)
         if event.responds(to: Selector(("_setTimestamp:"))) {
             try call(event, "_setTimestamp:", double: now)
         }
         try call(event, "_addTouch:forDelayedDelivery:", object: touch, bool: false)
-        app.sendEvent(event)
+        UIApplication.shared.sendEvent(event)
     }
 
     // MARK: Calling private setters

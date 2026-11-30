@@ -1,13 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, rmdir, stat, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { withFileLock, writeAtomic } from "./filelock.js";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { CommandError, sleep } from "./exec.js";
+import { CommandError } from "./exec.js";
 
 export interface BuildStamp {
   mtimeMs: number;
   size: number;
+  hash?: string;
 }
 
 export interface Lease {
@@ -58,39 +60,53 @@ function parse(raw: string): Lease[] {
   }
 }
 
-async function lock(): Promise<void> {
-  await mkdir(STATE_DIR, { recursive: true });
-  const deadline = Date.now() + 5_000;
-  for (;;) {
-    try {
-      await mkdir(LOCK);
-      return;
-    } catch {
-      // A holder that crashed leaves the directory behind.
-      const age = await stat(LOCK).then((s) => Date.now() - s.mtimeMs, () => 0);
-      if (age > 10_000) await rmdir(LOCK).catch(() => undefined);
-      if (Date.now() > deadline) throw new CommandError("Could not lock ~/.cache/axbridge/leases.json; another axbridge is stuck.");
-      await sleep(25);
-    }
-  }
+async function readFileLeases(): Promise<Lease[]> {
+  return prune(parse(await readFile(FILE, "utf8").catch(() => "[]")), Date.now());
 }
 
-async function update<T>(fn: (leases: Lease[]) => T): Promise<T> {
-  await lock();
-  try {
-    const leases = prune(parse(await readFile(FILE, "utf8").catch(() => "[]")), Date.now());
-    const result = fn(leases);
-    const tmp = `${FILE}.${process.pid}`;
-    await writeFile(tmp, JSON.stringify(leases, null, 2), { mode: 0o600 });
-    await rename(tmp, FILE);
-    return result;
-  } finally {
-    await rmdir(LOCK).catch(() => undefined);
-  }
+/** Runs with the lock already held; only for callers inside withFileLock(LOCK). */
+async function mutate<T>(fn: (leases: Lease[]) => T): Promise<T> {
+  const leases = await readFileLeases();
+  const result = fn(leases);
+  await writeAtomic(FILE, JSON.stringify(leases, null, 2));
+  return result;
+}
+
+function update<T>(fn: (leases: Lease[]) => T): Promise<T> {
+  return withFileLock(LOCK, () => mutate(fn));
+}
+
+function newLease(udid: string, name: string, now: number): Lease {
+  return { udid, name, owner: OWNER, pid: process.pid, label: basename(process.cwd()), cwd: process.cwd(), since: now, lastActive: now };
+}
+
+/**
+ * Creates a simulator and leases it in one step under the lock, so two sessions that both find
+ * no free device cannot pick the same pool name.
+ */
+export async function createLeased(create: () => Promise<{ udid: string; name: string }>): Promise<Lease> {
+  return withFileLock(LOCK, async () => {
+    const { udid, name } = await create();
+    return mutate((leases) => {
+      const lease = newLease(udid, name, Date.now());
+      leases.push(lease);
+      return { ...lease };
+    });
+  });
+}
+
+/** Keeps a session's lease alive while it only reads (screen, wait_for, screenshots). */
+export async function touchOwn(udid: string): Promise<void> {
+  const held = (await readFileLeases()).find((l) => l.udid === udid && l.owner === OWNER);
+  if (!held || Date.now() - held.lastActive < 60_000) return;
+  await update((leases) => {
+    const lease = leases.find((l) => l.udid === udid && l.owner === OWNER);
+    if (lease) lease.lastActive = Date.now();
+  });
 }
 
 export async function readLeases(): Promise<Lease[]> {
-  return prune(parse(await readFile(FILE, "utf8").catch(() => "[]")), Date.now());
+  return readFileLeases();
 }
 
 export function describeLease(lease: Lease, now = Date.now()): string {
@@ -120,7 +136,7 @@ export async function acquire(udid: string, name: string, opts: { force?: boolea
       held.lastActive = now;
       return { ...held };
     }
-    const lease: Lease = { udid, name, owner: OWNER, pid: process.pid, label: basename(process.cwd()), cwd: process.cwd(), since: now, lastActive: now };
+    const lease = newLease(udid, name, now);
     if (index >= 0) leases.splice(index, 1, lease);
     else leases.push(lease);
     return { ...lease };
@@ -162,6 +178,7 @@ export async function ownLeases(): Promise<Lease[]> {
 
 /** Synchronous, for the exit handler: hand back every device this server holds. */
 export function releaseAllSync(): Lease[] {
+  let locked = true;
   try {
     mkdirSync(LOCK);
   } catch {
@@ -172,23 +189,27 @@ export function releaseAllSync(): Lease[] {
         return 0;
       }
     })();
-    if (age < 10_000) return [];
+    locked = age >= 10_000;
   }
   try {
     const leases = parse(readFileSync(FILE, "utf8"));
     const mine = leases.filter((l) => l.owner === OWNER);
-    if (mine.length === 0) return [];
-    const tmp = `${FILE}.${process.pid}`;
+    // Someone else holds the lock: leave the file to them (our leases expire with this pid),
+    // but still report ours so the pool simulators get shut down.
+    if (mine.length === 0 || !locked) return mine;
+    const tmp = `${FILE}.${process.pid}.exit`;
     writeFileSync(tmp, JSON.stringify(leases.filter((l) => l.owner !== OWNER), null, 2), { mode: 0o600 });
     renameSync(tmp, FILE);
     return mine;
   } catch {
     return [];
   } finally {
-    try {
-      rmdirSync(LOCK);
-    } catch {
-      // already gone
+    if (locked) {
+      try {
+        rmdirSync(LOCK);
+      } catch {
+        // already gone
+      }
     }
   }
 }

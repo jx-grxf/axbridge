@@ -1,6 +1,7 @@
 import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { withFileLock, writeAtomic } from "./filelock.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CommandError } from "./exec.js";
@@ -14,25 +15,18 @@ export interface Session {
 
 const STATE_DIR = join(homedir(), ".cache", "axbridge");
 const STATE_FILE = join(STATE_DIR, "sessions.json");
-const sessions = new Map<string, Session>();
-let loaded = false;
+const STATE_LOCK = join(STATE_DIR, "sessions.lock");
 
-async function load(force = false): Promise<void> {
-  if (loaded && !force) return;
-  loaded = true;
+/** Read fresh every time: other agent sessions relaunch apps and change ports and tokens. */
+async function load(): Promise<Map<string, Session>> {
+  const sessions = new Map<string, Session>();
   try {
     const saved = JSON.parse(await readFile(STATE_FILE, "utf8")) as Session[];
-    sessions.clear();
     for (const s of saved) sessions.set(s.udid, s);
   } catch {
-    // first run
+    // first run, or a file from before the atomic writes
   }
-}
-
-async function persist(): Promise<void> {
-  await mkdir(STATE_DIR, { recursive: true });
-  await writeFile(STATE_FILE, JSON.stringify([...sessions.values()], null, 2));
-  await chmod(STATE_FILE, 0o600);
+  return sessions;
 }
 
 export function freePort(): Promise<number> {
@@ -48,25 +42,21 @@ export function freePort(): Promise<number> {
 }
 
 export async function newSession(udid: string, bundleId: string): Promise<Session> {
-  await load();
   const session = { udid, bundleId, port: await freePort(), token: randomBytes(24).toString("hex") };
-  sessions.set(udid, session);
-  await persist();
+  await withFileLock(STATE_LOCK, async () => {
+    const sessions = await load();
+    sessions.set(udid, session);
+    await writeAtomic(STATE_FILE, JSON.stringify([...sessions.values()], null, 2));
+  });
   return session;
 }
 
 export async function listSessions(): Promise<Session[]> {
-  await load(true);
-  return [...sessions.values()];
+  return [...(await load()).values()];
 }
 
 export async function sessionFor(udid: string): Promise<Session> {
-  await load();
-  let session = sessions.get(udid);
-  if (!session) {
-    await load(true);
-    session = sessions.get(udid);
-  }
+  const session = (await load()).get(udid);
   if (!session) throw new CommandError("The app was not launched through axbridge on this simulator. Call `launch` first.");
   return session;
 }

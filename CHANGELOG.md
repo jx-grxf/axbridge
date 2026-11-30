@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+**Several sessions on several simulators**
+- A session reserves a simulator with its first call that changes it. Other sessions can read the screen, but installing, launching and tapping there fail with the folder of the session that holds it. Before, a second session could install its build over yours and `launch` started the wrong app without a word. A reservation ends with its session or after 20 minutes idle.
+- New `claim_device`: picks a free pool simulator (`axbridge-<type>-N`) or creates one. With `from` and `bundleId` it installs the app from another simulator and copies its UserDefaults or all its data.
+- New `copy_prefs`, `release_device`, `sessions` and `fanout` (one tool on up to 8 simulators in parallel). `build_and_run` takes `devices` to build once and run everywhere.
+- `launch` warns when the installed build changed since this session installed it.
+- `shutdown` with `"all"` leaves simulators of other sessions running.
+- CLI: `axbridge sessions`, `axbridge release <device>`; `devices` shows who holds each simulator.
+
+**Fixes**
+- `launch` with `defaults` wrote into the simulator's own preferences, where the app never read them. They now go into the app's container, through the simulator's preferences daemon, so they persist.
+- `reset: "fresh"` could bring old UserDefaults back from the preferences cache. The cache is cleared before the data is deleted.
+- `record_start` returned before recording began, so the first moment was missing. It now waits for the first frames. `record_stop` can make a GIF (`gif: true`) and a contact sheet of `frames` evenly spaced frames, returned as an image (needs ffmpeg).
+- `launch` no longer waits several seconds to quit an app that is not running.
+
+**Touches** (Swift package)
+- Elements without an accessibility action (custom gestures, `onTapGesture` on shapes) are touched at their centre instead of failing with "cannot activate".
+- `tap` takes `x` and `y` for any point and `duration` for a long press. New endpoint `POST /touch`.
+- `tap` waits up to 2 s for an element that is not on screen yet before it reports "not found".
+
 ## 0.2.0
 
 **Swift package**

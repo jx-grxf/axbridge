@@ -10,6 +10,7 @@ export type AnalyticsErrorKind =
   | "timeout"
   | "bridge_unreachable"
   | "build_error"
+  | "device_in_use"
   | "other";
 
 export interface AnalyticsEvent {
@@ -78,6 +79,7 @@ export function analyticsEnabled(): boolean {
 
 export function classifyError(message: string): AnalyticsErrorKind {
   const m = message || "";
+  if (/is in use by another session/i.test(m)) return "device_in_use";
   if (/cannot activate|202|coordinate tap/i.test(m)) return "cannot_activate";
   if (/not found|no element|\b404\b|no match|couldn't find|unable to find/i.test(m)) return "not_found";
   if (/no focused|no input|focus a field|first responder|no active text/i.test(m)) return "no_input";
@@ -477,6 +479,16 @@ function detectInsights(
       title: `${unreachable} unreachable bridge error${unreachable === 1 ? "" : "s"}`,
       detail: "The in-app HTTP bridge did not respond (app crashed, backgrounded, or non-Debug build).",
       suggestion: "Verify `AXBridge.start()` runs in Debug builds and inspect `logs` for crashes.",
+    });
+  }
+
+  const inUse = ctx.errorsByKind.device_in_use ?? 0;
+  if (inUse > 0) {
+    insights.push({
+      severity: "medium",
+      title: `${inUse} call${inUse === 1 ? "" : "s"} on a simulator another session holds`,
+      detail: "Several agent sessions share the same simulators.",
+      suggestion: "Start each session with `claim_device`, so every session gets its own simulator.",
     });
   }
 

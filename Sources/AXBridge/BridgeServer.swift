@@ -101,8 +101,10 @@ final class BridgeServer {
             return await adjust(request.body)
         case ("POST", "/wait"):
             return await waitFor(request.body)
+        case ("POST", "/touch"):
+            return await touch(request.body)
         default:
-            return ("404 Not Found", "GET /screen · POST /tap /type /clear /go /scroll /back /frame /action /adjust /wait")
+            return ("404 Not Found", "GET /screen · POST /tap /touch /type /clear /go /scroll /back /frame /action /adjust /wait")
         }
     }
 
@@ -117,7 +119,35 @@ final class BridgeServer {
         }
         if reader.activate(element) { return ("200 OK", await settled()) }
         let center = CGPoint(x: element.frame.midX, y: element.frame.midY)
-        return ("202 Accepted", "cannot activate, tap at \(Int(center.x)) \(Int(center.y))")
+        do {
+            try await TouchSynthesizer.tap(at: center)
+            return ("200 OK", await settled())
+        } catch {
+            return ("202 Accepted", "cannot activate \(target) and \(error); its centre is \(Int(center.x)) \(Int(center.y))")
+        }
+    }
+
+    private func touch(_ body: String) async -> (String, String) {
+        guard let req = TouchRequest.parse(body) else {
+            return ("400 Bad Request", "expected JSON {\"x\": 100, \"y\": 200} or {\"target\": \"...\"}, optional \"duration\" in seconds")
+        }
+        let point: CGPoint
+        switch req.location {
+        case .point(let x, let y):
+            point = CGPoint(x: x, y: y)
+        case .target(let target):
+            reader.collect()
+            guard let element = reader.find(target) else {
+                return ("404 Not Found", "not found: \(target)\n\n" + reader.render(reader.lastElements))
+            }
+            point = CGPoint(x: element.frame.midX, y: element.frame.midY)
+        }
+        do {
+            try await TouchSynthesizer.tap(at: point, hold: req.duration)
+        } catch {
+            return ("409 Conflict", "\(error)")
+        }
+        return ("200 OK", await settled())
     }
 
     private func performAction(_ body: String) async -> (String, String) {

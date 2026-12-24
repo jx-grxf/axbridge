@@ -11,24 +11,27 @@ permissions:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Check that the tag matches the package version
-        run: test "v$(node -p "require('./mcp/package.json').version")" = "$GITHUB_REF_NAME"
+      # Before npm publish, because a published version cannot be replaced.
+      - name: Check the versions and take the notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$(node -p "require('./mcp/package.json').version")" = "$version" || { echo "mcp/package.json is not $version"; exit 1; }
+          grep -qF "export const VERSION = \"$version\";" mcp/src/version.ts || { echo "mcp/src/version.ts is not $version"; exit 1; }
+          awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
       - run: npm ci && npm run build && npm test
         working-directory: mcp
       # Trusted publishing: npm checks this workflow's OIDC token, no secret is stored.
       - run: npm install -g npm@latest
       - run: npm publish --access public
         working-directory: mcp
-      - name: GitHub release from CHANGELOG.md
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
-          test -s notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" --title "axbridge $version" --notes-file notes.md --verify-tag
+      - name: GitHub release
+        run: gh release create "$GITHUB_REF_NAME" --title "axbridge ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
         env:
           GH_TOKEN: ${{ github.token }}

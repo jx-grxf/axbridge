@@ -20,7 +20,8 @@ walks only that.
 
 Actions use what the element already supports: `accessibilityActivate()` for buttons and
 rows, `becomeFirstResponder()` for text fields, the tab bar controller's delegate for tabs,
-`UIControl.sendActions` as a fallback. Text is inserted with `UIKeyInput.insertText`, so no
+`UIControl.sendActions` as a fallback. An element that supports none of these gets a synthesized
+touch at its centre. Text is inserted with `UIKeyInput.insertText`, so no
 keyboard is involved. `back` dismisses the top sheet or pops the deepest visible navigation
 controller. `go` calls the handler you pass to `start(openURL:)`. `action` runs an element's
 custom accessibility actions (SwiftUI `.swipeActions` and friends), `adjust` calls
@@ -43,7 +44,8 @@ the screen scale. `compare` uses pixelmatch.
 | Request | Body | Answer |
 |---|---|---|
 | `GET /screen` | | screen as text (including `actions:[…]` when present) |
-| `POST /tap` | target | new screen, `404` if not found, `202` with a point if the element cannot be activated |
+| `POST /tap` | target | new screen, `404` if not found, `202` with a point if neither activation nor a touch worked |
+| `POST /touch` | JSON `{"x","y"}` or `{"target"}`, optional `duration` in seconds | new screen after a touch at that point |
 | `POST /type` | text (optional `X-AXBridge-Submit: 1`) | new screen |
 | `POST /clear` | | new screen |
 | `POST /scroll` | `down`, `up`, `top`, `bottom`, `left`, `right`, or JSON `{"direction","target","maxSwipes"}` | new screen |
@@ -57,4 +59,4 @@ the screen scale. `compare` uses pixelmatch.
 Every request needs `X-AXBridge-Token` and must not carry `Origin`. Errors are plain text:
 `400` malformed request, `401` token, `404` target not found (the body lists the screen),
 `409` the action does not apply (no focused field, no matching action, not adjustable,
-nothing to scroll), `408` `wait` timed out.
+nothing to scroll, no touch possible), `408` `wait` timed out.

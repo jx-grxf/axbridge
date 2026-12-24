@@ -41,6 +41,7 @@ Paste this into `CLAUDE.md`, `AGENTS.md` or `.cursor/rules` so the agent uses th
 ## iOS Simulator
 
 Use the axbridge MCP tools to check the app in the Simulator.
+- If other agent sessions run on this Mac, call `claim_device` first to get your own simulator.
 - Start with `build_and_run` (scheme <YourScheme>) or `launch` (bundle id <your.bundle.id>).
   Pass `defaults: { <yourOnboardingKey>: true }` to skip onboarding unless onboarding is
   what you are checking.
